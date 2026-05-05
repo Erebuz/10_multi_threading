@@ -8,6 +8,7 @@ import glob
 import logging
 import logging.handlers
 import collections
+import time
 from concurrent.futures.process import ProcessPoolExecutor
 from itertools import repeat
 from optparse import OptionParser
@@ -23,6 +24,23 @@ import concurrent.futures
 NORMAL_ERR_RATE = 0.01
 AppsInstalled = collections.namedtuple("AppsInstalled", ["dev_type", "dev_id", "lat", "lon", "apps"])
 
+class MemcacheClientPool:
+    def __init__(self):
+        self.clients: dict[str, memcache.Client] = {}
+
+    def __call__(self, address: list[str]):
+        address_str = ''.join(address)
+        if address_str in self.clients:
+            return self.clients.get(address_str)
+
+        client = memcache.Client(address,
+                                 socket_timeout=1,
+                                 dead_retry=30)
+        self.clients[address_str] = client
+        return client
+
+
+
 
 def dot_rename(path):
     head, fn = os.path.split(path)
@@ -37,13 +55,14 @@ def insert_appsinstalled(memc_addr, appsinstalled, dry_run=False):
     key = f"{appsinstalled.dev_type}:{appsinstalled.dev_id}"
     ua.apps.extend(appsinstalled.apps)
     packed = ua.SerializeToString()
-    # @TODO persistent connection
-    # @TODO retry and timeouts!
+
+    clients_pool = MemcacheClientPool()
+
     try:
         if dry_run:
             logging.debug(f"{memc_addr} - {key} -> {str(ua).replace(chr(10), ' ')}")
         else:
-            memc = memcache.Client([memc_addr])
+            memc = clients_pool([memc_addr])
             memc.set(key, packed)
     except Exception as e:
         logging.exception(f"Cannot write to memc {memc_addr}: {e}")
@@ -75,13 +94,10 @@ def main(options):
     with multiprocessing.Manager() as manager:
         log_queue = manager.Queue()
 
-        # Настраиваем логирование в ГЛАВНОМ процессе (куда всё будет стекаться)
-        # Здесь мы определяем, КУДА писать: в консоль, в файл и т.д.
         console_handler = logging.StreamHandler()
         formatter = logging.Formatter('[%(levelname)s / %(processName)s] %(message)s')
         console_handler.setFormatter(formatter)
 
-        # Listener будет забирать логи из очереди и передавать их в console_handler
         listener = logging.handlers.QueueListener(log_queue, console_handler)
         listener.start()
 
@@ -96,8 +112,9 @@ def main(options):
             fns = executor.map(parse_file, files_names, repeat(options))
 
             for fn in fns:
-                dot_rename(fn)
-                logging.info(f'Rename {fn}')
+                if fn:
+                    dot_rename(fn)
+                    logging.info(f'Rename {fn}')
 
         listener.stop()
 
@@ -200,7 +217,11 @@ if __name__ == '__main__':
 
     logging.info(f"Memc loader started with options: {opts}")
     try:
+        start = time.perf_counter()
         main(opts)
+        end = time.perf_counter()
+
+        logging.info(f"Memc loader finished for {end - start} seconds")
     except Exception as e:
         logging.exception(f"Unexpected error: {e}")
         sys.exit(1)
