@@ -1,11 +1,15 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
+import multiprocessing
 import os
 import gzip
 import sys
 import glob
 import logging
+import logging.handlers
 import collections
+from concurrent.futures.process import ProcessPoolExecutor
+from itertools import repeat
 from optparse import OptionParser
 # brew install protobuf
 # protoc --python_out=. ./appsinstalled.proto
@@ -13,6 +17,8 @@ from optparse import OptionParser
 import appsinstalled_pb2
 # pip install python-memcached
 import memcache
+
+import concurrent.futures
 
 NORMAL_ERR_RATE = 0.01
 AppsInstalled = collections.namedtuple("AppsInstalled", ["dev_type", "dev_id", "lat", "lon", "apps"])
@@ -66,49 +72,86 @@ def parse_appsinstalled(line):
 
 
 def main(options):
+    with multiprocessing.Manager() as manager:
+        log_queue = manager.Queue()
+
+        # Настраиваем логирование в ГЛАВНОМ процессе (куда всё будет стекаться)
+        # Здесь мы определяем, КУДА писать: в консоль, в файл и т.д.
+        console_handler = logging.StreamHandler()
+        formatter = logging.Formatter('[%(levelname)s / %(processName)s] %(message)s')
+        console_handler.setFormatter(formatter)
+
+        # Listener будет забирать логи из очереди и передавать их в console_handler
+        listener = logging.handlers.QueueListener(log_queue, console_handler)
+        listener.start()
+
+        files_names = sorted(glob.iglob(options.pattern))
+
+        cpus: int = os.cpu_count() or 1
+        logging.info(f'Start script with {cpus} process')
+        with ProcessPoolExecutor(max_workers=cpus,
+                                 initializer=worker_init,
+                                 initargs=(log_queue,)
+                                 ) as executor:
+            fns = executor.map(parse_file, files_names, repeat(options))
+
+            for fn in fns:
+                dot_rename(fn)
+                logging.info(f'Rename {fn}')
+
+        listener.stop()
+
+def worker_init(queue: multiprocessing.Queue) -> None:
+    queue_handler = logging.handlers.QueueHandler(queue)
+    root = logging.getLogger()
+    root.setLevel(logging.DEBUG)
+    root.handlers = []
+    root.addHandler(queue_handler)
+
+def parse_file(fn, options):
+    processed = errors = 0
     device_memc = {
         "idfa": options.idfa,
         "gaid": options.gaid,
         "adid": options.adid,
         "dvid": options.dvid,
     }
-    for fn in glob.iglob(options.pattern):
-        processed = errors = 0
-        logging.info(f'Processing {fn}')
-        try:
-            with gzip.open(fn, mode='rt', encoding='utf-8') as fd:
-                for line in fd:
-                    line = line.strip()
-                    if not line:
-                        continue
-                    appsinstalled = parse_appsinstalled(line)
-                    if not appsinstalled:
-                        errors += 1
-                        continue
-                    memc_addr = device_memc.get(appsinstalled.dev_type)
-                    if not memc_addr:
-                        errors += 1
-                        logging.error(f"Unknown device type: {appsinstalled.dev_type}")
-                        continue
-                    ok = insert_appsinstalled(memc_addr, appsinstalled, options.dry)
-                    if ok:
-                        processed += 1
-                    else:
-                        errors += 1
-        except OSError as e:
-            logging.exception(f"Error opening file {fn}: {e}")
-            continue
 
-        if not processed:
-            # dot_rename(fn)
-            continue
+    logging.info(f'Processing {fn}')
 
-        err_rate = float(errors) / processed
-        if err_rate < NORMAL_ERR_RATE:
-            logging.info(f"Acceptable error rate ({err_rate}). Successful load")
-        else:
-            logging.error(f"High error rate ({err_rate} > {NORMAL_ERR_RATE}). Failed load")
-        # dot_rename(fn)
+    try:
+        with gzip.open(fn, mode='rt', encoding='utf-8') as fd:
+            for line in fd:
+                line = line.strip()
+                if not line:
+                    continue
+                appsinstalled = parse_appsinstalled(line)
+                if not appsinstalled:
+                    errors += 1
+                    continue
+                memc_addr = device_memc.get(appsinstalled.dev_type)
+                if not memc_addr:
+                    errors += 1
+                    logging.error(f"Unknown device type: {appsinstalled.dev_type}")
+                    continue
+                ok = insert_appsinstalled(memc_addr, appsinstalled, options.dry)
+                if ok:
+                    processed += 1
+                else:
+                    errors += 1
+    except OSError as e:
+        logging.exception(f"Error opening file {fn}: {e}")
+        return False
+
+    if not processed:
+        return fn
+
+    err_rate = float(errors) / processed
+    if err_rate < NORMAL_ERR_RATE:
+        logging.info(f"Acceptable error rate ({err_rate}). Successful load")
+    else:
+        logging.error(f"High error rate ({err_rate} > {NORMAL_ERR_RATE}). Failed load")
+    return fn
 
 
 def prototest():
